@@ -76,7 +76,14 @@ fn sfu_request(request: http::Request) -> Option<http::Response> {
         error!("Refusing a non-HTTPS SFU request");
         return None;
     }
+    // Signal's SFU has a certificate from Signal's own CA: trust that root only, as the
+    // Signal apps do (the same root libsignal pins)
+    static SIGNAL_ROOT: &[u8] = include_bytes!("signal-root.der");
+    let roots = ureq::tls::RootCerts::Specific(std::sync::Arc::new(vec![
+        ureq::tls::Certificate::from_der(SIGNAL_ROOT),
+    ]));
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build())
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
