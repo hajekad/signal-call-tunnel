@@ -426,6 +426,7 @@ impl CallStateHandler for TunnelStateHandler {
         enabled: bool,
     ) -> Result<()> {
         debug!("Remote video state: {}", enabled);
+        crate::video::remote_camera(enabled);
         Ok(())
     }
 

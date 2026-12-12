@@ -2,6 +2,7 @@ mod config;
 mod control;
 mod platform;
 mod pipe_audio;
+mod video;
 
 use std::io::BufRead;
 use std::io::BufReader;
@@ -26,6 +27,7 @@ use ringrtc::webrtc::{
 use crate::config::{AudioMode, Config};
 use crate::control::{ControlMessage, start_control_channel};
 use crate::pipe_audio::PipeAudioDevice;
+use crate::video::VideoPipe;
 use crate::platform::{
     PlatformEvent, TunnelGroupHandler, TunnelSignalingSender, TunnelStateHandler,
 };
@@ -143,6 +145,24 @@ fn main() -> Result<()> {
             }
         };
 
+    // Pipe mode also carries video, on a socket next to the audio one
+    let (video_commands, video_command_rx) = mpsc::channel::<video::Command>();
+    let video_pipe = match &audio_binding {
+        AudioBinding::Pipe => {
+            let mut path = config.pipe_socket_path().into_os_string();
+            path.push(".video");
+            match VideoPipe::new(path.into(), video_commands) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    error!("Video pipe unavailable: {}", e);
+                    None
+                }
+            }
+        }
+        AudioBinding::Device(_) => None,
+    };
+    let mut outgoing_video: Option<ringrtc::webrtc::media::VideoTrack> = None;
+
     // Channel for platform events (signaling + state changes)
     let (event_sender, event_receiver) = mpsc::channel::<PlatformEvent>();
 
@@ -253,6 +273,23 @@ fn main() -> Result<()> {
             info!("Received SIGTERM, exiting cleanly");
             break;
         }
+        while let Ok(video::Command::Camera(on)) = video_command_rx.try_recv() {
+            info!("Local camera: {}", on);
+            if let Some(pipe) = &video_pipe {
+                pipe.set_camera(on);
+            }
+            if let Some(track) = &outgoing_video {
+                track.set_enabled(on);
+            }
+            if let Ok(mut connection) = call_manager.active_connection() {
+                if let Err(e) = connection.update_sender_status(signaling::SenderStatus {
+                    video_enabled: Some(on),
+                    ..Default::default()
+                }) {
+                    error!("Failed to update the camera state: {}", e);
+                }
+            }
+        }
         let msg = match control.msg_receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(msg) => msg,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -291,6 +328,9 @@ fn main() -> Result<()> {
             } => {
                 let call_id = CallId::from(cid);
                 info!("Proceeding with call: call_id={}", cid);
+                // Relay-only media, so neither side learns the other's IP address
+                let hide_ip = hide_ip
+                    || std::env::var("SIGNAL_CALL_TUNNEL_HIDE_IP").is_ok_and(|v| v == "1");
 
                 let ice_server_list: Vec<IceServer> = ice_servers
                     .iter()
@@ -325,16 +365,29 @@ fn main() -> Result<()> {
                         }
                     };
 
+                outgoing_video_track.set_enabled(false);
+                let incoming_video_sink: Box<dyn VideoSink> = match &video_pipe {
+                    Some(pipe) => {
+                        pipe.start_pushing(outgoing_video_source.clone());
+                        pipe.sink()
+                    }
+                    None => Box::new(NullVideoSink),
+                };
+                outgoing_video = Some(outgoing_video_track.clone());
                 let call_context = NativeCallContext::new(
                     hide_ip,
                     ice_server_list,
                     outgoing_audio_track,
                     outgoing_video_track,
-                    Box::new(NullVideoSink),
+                    incoming_video_sink,
                 );
 
                 let call_config = CallConfig {
-                    data_mode: DataMode::Low,
+                    data_mode: if video_pipe.is_some() {
+                        DataMode::Normal
+                    } else {
+                        DataMode::Low
+                    },
                     ..Default::default()
                 };
 
