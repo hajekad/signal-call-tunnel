@@ -28,6 +28,21 @@ pub enum PlatformEvent {
         state: String,
         reason: Option<String>,
     },
+    /// A RingRTC call message for one user (group calls)
+    SendCallMessage {
+        recipient: UserId,
+        opaque: Vec<u8>,
+        urgent: bool,
+    },
+    /// A RingRTC call message for the group's members (or only `recipients`)
+    SendCallMessageToGroup {
+        group_id: Vec<u8>,
+        opaque: Vec<u8>,
+        urgent: bool,
+        recipients: Vec<UserId>,
+    },
+    /// The group call needs something from the parent: "membershipProof" or "groupMembers"
+    Request(&'static str),
 }
 
 #[derive(Debug)]
@@ -99,6 +114,26 @@ impl PlatformEvent {
                     )
                 }
             },
+            PlatformEvent::SendCallMessage { recipient, opaque, urgent } => serde_json::json!({
+                "type": "sendCallMessage",
+                "recipientUuid": BASE64.encode(recipient),
+                "opaque": BASE64.encode(opaque),
+                "urgent": urgent,
+            })
+            .to_string(),
+            PlatformEvent::SendCallMessageToGroup { group_id, opaque, urgent, recipients } => {
+                serde_json::json!({
+                    "type": "sendCallMessageToGroup",
+                    "groupId": BASE64.encode(group_id),
+                    "opaque": BASE64.encode(opaque),
+                    "urgent": urgent,
+                    "recipientUuids": recipients.iter().map(|r| BASE64.encode(r)).collect::<Vec<_>>(),
+                })
+                .to_string()
+            }
+            PlatformEvent::Request(what) => {
+                serde_json::json!({"type": "request", "what": what}).to_string()
+            }
             PlatformEvent::StateChange { state, reason } => {
                 if let Some(reason) = reason {
                     format!(
@@ -338,22 +373,31 @@ impl SignalingSender for TunnelSignalingSender {
 
     fn send_call_message(
         &self,
-        _recipient_id: UserId,
-        _message: Vec<u8>,
-        _urgency: group_call::SignalingMessageUrgency,
+        recipient_id: UserId,
+        message: Vec<u8>,
+        urgency: group_call::SignalingMessageUrgency,
     ) -> Result<()> {
-        // No-op for 1:1 calls
+        let _ = self.event_sender.send(PlatformEvent::SendCallMessage {
+            recipient: recipient_id,
+            opaque: message,
+            urgent: urgency == group_call::SignalingMessageUrgency::HandleImmediately,
+        });
         Ok(())
     }
 
     fn send_call_message_to_group(
         &self,
-        _group_id: group_call::GroupId,
-        _message: Vec<u8>,
-        _urgency: group_call::SignalingMessageUrgency,
-        _recipients_override: HashSet<UserId>,
+        group_id: group_call::GroupId,
+        message: Vec<u8>,
+        urgency: group_call::SignalingMessageUrgency,
+        recipients_override: HashSet<UserId>,
     ) -> Result<()> {
-        // No-op for 1:1 calls
+        let _ = self.event_sender.send(PlatformEvent::SendCallMessageToGroup {
+            group_id,
+            opaque: message,
+            urgent: urgency == group_call::SignalingMessageUrgency::HandleImmediately,
+            recipients: recipients_override.into_iter().collect(),
+        });
         Ok(())
     }
 
@@ -472,11 +516,56 @@ impl CallStateHandler for TunnelStateHandler {
     }
 }
 
-/// Implements GroupUpdateHandler -- all no-ops for 1:1 calls.
-pub struct TunnelGroupHandler;
+/// Implements GroupUpdateHandler -- the group call's state, participants and requests.
+pub struct TunnelGroupHandler {
+    pub event_sender: mpsc::Sender<PlatformEvent>,
+}
 
 impl GroupUpdateHandler for TunnelGroupHandler {
-    fn handle_group_update(&self, _update: GroupUpdate) -> Result<()> {
+    fn handle_group_update(&self, update: GroupUpdate) -> Result<()> {
+        let state = |state: &str, reason: Option<String>| {
+            let _ = self.event_sender.send(PlatformEvent::StateChange {
+                state: state.to_string(),
+                reason,
+            });
+        };
+        match update {
+            GroupUpdate::RequestMembershipProof(_) => {
+                let _ = self.event_sender.send(PlatformEvent::Request("membershipProof"));
+            }
+            GroupUpdate::RequestGroupMembers(_) => {
+                let _ = self.event_sender.send(PlatformEvent::Request("groupMembers"));
+            }
+            GroupUpdate::JoinStateChanged(_, join_state) => {
+                info!("Group call join state: {:?}", join_state);
+                match join_state {
+                    group_call::JoinState::Joined(_) => state("Connected", None),
+                    group_call::JoinState::Pending(_) | group_call::JoinState::Joining => {}
+                    group_call::JoinState::NotJoined(_) => {
+                        if crate::group::joined() {
+                            state("Ended", Some("left".to_string()));
+                        }
+                    }
+                }
+            }
+            GroupUpdate::ConnectionStateChanged(_, connection_state) => {
+                info!("Group call connection state: {:?}", connection_state);
+                match connection_state {
+                    group_call::ConnectionState::Reconnecting => state("Connecting", None),
+                    group_call::ConnectionState::Connected if crate::group::joined() => {
+                        state("Connected", None)
+                    }
+                    _ => {}
+                }
+            }
+            GroupUpdate::RemoteDeviceStatesChanged(_, devices) => {
+                crate::group::devices_changed(&devices);
+            }
+            GroupUpdate::Ended(_, reason, _) => {
+                state("Ended", Some(format!("{:?}", reason)));
+            }
+            other => debug!("Group update: {}", other),
+        }
         Ok(())
     }
 }

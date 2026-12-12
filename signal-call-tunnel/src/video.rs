@@ -10,6 +10,10 @@
 //! * `V` + `u8`: the remote camera was turned on (1) or off (0).
 //! * `F` + `u32 width` + `u32 height` + `width * height * 4` RGBA bytes: a remote camera
 //!   frame, upright, at most [`MAX_SIDE`] px on its long side and [`INCOMING_FPS`] per second.
+//!   In a group call, frames of one participant at a time (the latest speaker).
+//! * `P` + `u32 length` + UTF-8 JSON: a group call's participants changed:
+//!   `{"people": [uuid, ...], "speaker": uuid or null, "camera": uuid or null}` (the
+//!   latest speaker, and whose camera the frames show).
 //!
 //! Peer to tunnel:
 //! * `E` + `u8`: turn the local camera on (1) or off (0).
@@ -47,10 +51,19 @@ pub fn remote_camera(enabled: bool) {
     }
 }
 
+/// A group call's participants changed (from the group update handler).
+pub fn people(json: &str) {
+    if let Some(out) = OUT.get() {
+        // Participant updates matter more than frames: wait for room
+        let _ = out.send(Out::People(json.to_string()));
+    }
+}
+
 /// Messages for the peer.
 enum Out {
     RemoteCamera(bool),
     Frame(u32, u32, Vec<u8>),
+    People(String),
 }
 
 /// What the peer asked for, for the call's main loop.
@@ -136,7 +149,10 @@ struct PipeSink {
 }
 
 impl VideoSink for PipeSink {
-    fn on_video_frame(&self, _demux_id: u32, frame: VideoFrame) {
+    fn on_video_frame(&self, demux_id: u32, frame: VideoFrame) {
+        if !crate::group::shows(demux_id) {
+            return;
+        }
         {
             let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
             if last.is_some_and(|t| t.elapsed() < Duration::from_millis(1000 / INCOMING_FPS)) {
@@ -214,6 +230,11 @@ fn serve(
                 bytes.extend_from_slice(&w.to_le_bytes());
                 bytes.extend_from_slice(&h.to_le_bytes());
                 bytes.extend_from_slice(&rgba);
+            }
+            Out::People(json) => {
+                bytes.push(b'P');
+                bytes.extend_from_slice(&(json.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(json.as_bytes());
             }
         }
         let mut guard = peer.lock().unwrap_or_else(|e| e.into_inner());

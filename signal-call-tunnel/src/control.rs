@@ -22,6 +22,8 @@ pub enum ControlMessage {
         age_ms: u64,
         sender_identity_key: Vec<u8>,
         receiver_identity_key: Vec<u8>,
+        /// The caller asked for a video call
+        video: bool,
     },
     ReceivedAnswer {
         opaque: Vec<u8>,
@@ -32,6 +34,51 @@ pub enum ControlMessage {
     ReceivedIce { candidates: Vec<Vec<u8>>, sender_device_id: u32 },
     Accept,
     Hangup,
+    /// Join a group call on the SFU instead of a 1:1 call
+    JoinGroup {
+        group_id: Vec<u8>,
+        sfu_url: String,
+        membership_proof: Vec<u8>,
+        members: Vec<GroupMemberConfig>,
+    },
+    /// Ring the group's members (a group call we started)
+    Ring,
+    /// A fresh membership proof for the group call
+    MembershipProof { proof: Vec<u8> },
+    /// The group's members, for the group call
+    GroupMembers { members: Vec<GroupMemberConfig> },
+    /// A RingRTC call message (group calls: media keys and more) from another user
+    ReceivedCallMessage {
+        sender_uuid: Vec<u8>,
+        sender_device_id: u32,
+        opaque: Vec<u8>,
+        age_ms: u64,
+    },
+}
+
+/// A group member: their 16-byte ACI and its ciphertext under the group's key.
+#[derive(Debug, Clone)]
+pub struct GroupMemberConfig {
+    pub user_id: Vec<u8>,
+    pub member_id: Vec<u8>,
+}
+
+fn b64(v: &Value) -> Vec<u8> {
+    BASE64.decode(v.as_str().unwrap_or("")).unwrap_or_default()
+}
+
+fn members(v: &Value) -> Vec<GroupMemberConfig> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .map(|m| GroupMemberConfig {
+                    user_id: b64(&m["userId"]),
+                    member_id: b64(&m["memberId"]),
+                })
+                .filter(|m| m.user_id.len() == 16 && !m.member_id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +138,7 @@ pub fn parse_message(line: &str) -> Result<ControlMessage> {
             receiver_identity_key: BASE64
                 .decode(v["receiverIdentityKey"].as_str().unwrap_or(""))
                 .unwrap_or_default(),
+            video: v["callMediaType"].as_str() == Some("video"),
         }),
         "receivedAnswer" => Ok(ControlMessage::ReceivedAnswer {
             opaque: BASE64
@@ -119,6 +167,28 @@ pub fn parse_message(line: &str) -> Result<ControlMessage> {
             Ok(ControlMessage::ReceivedIce { candidates, sender_device_id })
         }
         "accept" => Ok(ControlMessage::Accept),
+        "joinGroup" => Ok(ControlMessage::JoinGroup {
+            group_id: b64(&v["groupId"]),
+            sfu_url: v["sfuUrl"]
+                .as_str()
+                .unwrap_or("https://sfu.voip.signal.org")
+                .to_string(),
+            membership_proof: b64(&v["membershipProof"]),
+            members: members(&v["members"]),
+        }),
+        "ring" => Ok(ControlMessage::Ring),
+        "membershipProof" => Ok(ControlMessage::MembershipProof {
+            proof: b64(&v["membershipProof"]),
+        }),
+        "groupMembers" => Ok(ControlMessage::GroupMembers {
+            members: members(&v["members"]),
+        }),
+        "receivedCallMessage" => Ok(ControlMessage::ReceivedCallMessage {
+            sender_uuid: b64(&v["senderUuid"]),
+            sender_device_id: v["senderDeviceId"].as_u64().unwrap_or(1) as u32,
+            opaque: b64(&v["opaque"]),
+            age_ms: v["age"].as_u64().unwrap_or(0),
+        }),
         "hangup" => Ok(ControlMessage::Hangup),
         _ => bail!("unknown message type: {}", msg_type),
     }
@@ -155,6 +225,41 @@ mod tests {
     use super::*;
 
     // --- parse_message tests ---
+
+    #[test]
+    fn parse_join_group() {
+        let msg = parse_message(
+            r#"{"type":"joinGroup","groupId":"AQID","sfuUrl":"https://sfu.example","membershipProof":"cHJvb2Y=",
+               "members":[{"userId":"AAECAwQFBgcICQoLDA0ODw==","memberId":"Y2lwaGVy"},{"userId":"AQ==","memberId":"eA=="}]}"#,
+        )
+        .unwrap();
+        match msg {
+            ControlMessage::JoinGroup { group_id, sfu_url, membership_proof, members } => {
+                assert_eq!(group_id, vec![1, 2, 3]);
+                assert_eq!(sfu_url, "https://sfu.example");
+                assert_eq!(membership_proof, b"proof");
+                // The member without a 16-byte id is dropped
+                assert_eq!(members.len(), 1);
+                assert_eq!(members[0].member_id, b"cipher");
+            }
+            _ => panic!("expected JoinGroup, got {:?}", msg),
+        }
+    }
+
+    #[test]
+    fn parse_received_call_message() {
+        let msg = parse_message(
+            r#"{"type":"receivedCallMessage","senderUuid":"AAECAwQFBgcICQoLDA0ODw==","senderDeviceId":3,"opaque":"AQI=","age":5}"#,
+        )
+        .unwrap();
+        match msg {
+            ControlMessage::ReceivedCallMessage { sender_uuid, sender_device_id, opaque, age_ms } => {
+                assert_eq!(sender_uuid.len(), 16);
+                assert_eq!((sender_device_id, opaque, age_ms), (3, vec![1, 2], 5));
+            }
+            _ => panic!("expected ReceivedCallMessage, got {:?}", msg),
+        }
+    }
 
     #[test]
     fn parse_create_outgoing_call() {
@@ -251,6 +356,7 @@ mod tests {
                 age_ms,
                 sender_identity_key,
                 receiver_identity_key,
+                ..
             } => {
                 assert_eq!(call_id, 100);
                 assert_eq!(peer_id, "0b949a17-dc53-41b1-9ebc-dea99cb93920");
@@ -296,7 +402,7 @@ mod tests {
         let json = r#"{"type":"receivedIce","candidates":["AQID","BAUG"]}"#;
         let msg = parse_message(json).unwrap();
         match msg {
-            ControlMessage::ReceivedIce { candidates } => {
+            ControlMessage::ReceivedIce { candidates, .. } => {
                 assert_eq!(candidates.len(), 2);
                 assert_eq!(candidates[0], vec![1, 2, 3]);
                 assert_eq!(candidates[1], vec![4, 5, 6]);
@@ -309,7 +415,7 @@ mod tests {
     fn parse_received_ice_empty() {
         let msg = parse_message(r#"{"type":"receivedIce","candidates":[]}"#).unwrap();
         match msg {
-            ControlMessage::ReceivedIce { candidates } => {
+            ControlMessage::ReceivedIce { candidates, .. } => {
                 assert!(candidates.is_empty());
             }
             _ => panic!("expected ReceivedIce, got {:?}", msg),
