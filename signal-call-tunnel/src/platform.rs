@@ -43,6 +43,8 @@ pub enum PlatformEvent {
     },
     /// The group call needs something from the parent: "membershipProof" or "groupMembers"
     Request(&'static str),
+    /// The group call's era (its id on the SFU), once known: the parent announces it in the group
+    GroupCallEra(String),
 }
 
 #[derive(Debug)]
@@ -133,6 +135,9 @@ impl PlatformEvent {
             }
             PlatformEvent::Request(what) => {
                 serde_json::json!({"type": "request", "what": what}).to_string()
+            }
+            PlatformEvent::GroupCallEra(era) => {
+                serde_json::json!({"type": "groupCallEra", "eraId": era}).to_string()
             }
             PlatformEvent::StateChange { state, reason } => {
                 if let Some(reason) = reason {
@@ -563,6 +568,11 @@ impl GroupUpdateHandler for TunnelGroupHandler {
             }
             GroupUpdate::Ended(_, reason, _) => {
                 state("Ended", Some(format!("{:?}", reason)));
+            }
+            GroupUpdate::PeekChanged { peek_info, .. } => {
+                if let Some(era) = peek_info.era_id {
+                    let _ = self.event_sender.send(PlatformEvent::GroupCallEra(era));
+                }
             }
             other => debug!("Group update: {}", other),
         }
