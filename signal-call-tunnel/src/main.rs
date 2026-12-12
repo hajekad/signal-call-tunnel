@@ -16,14 +16,20 @@ use anyhow::{Context, Result};
 use log::{debug, error, info};
 
 use ringrtc::common::{CallConfig, CallId, CallMediaType, DataMode, DeviceId};
-use ringrtc::core::{call_manager::CallManager, group_call, signaling};
+use ringrtc::core::{
+    call_manager::{CallManager, CreateGroupCallParams},
+    endpoint::{IceConfig, LocalMedia},
+    group_call, signaling,
+};
 use ringrtc::lite::sfu::GroupMember;
 use ringrtc::lite::http;
 use ringrtc::native::{NativeCallContext, NativePlatform, PeerId};
 use ringrtc::virtual_audio::VirtualAudioDevicePair;
 use ringrtc::webrtc::{
     media::{VideoFrame, VideoSink},
-    peer_connection_factory::{AudioBackend, AudioConfig, IceServer, PeerConnectionFactory},
+    peer_connection_factory::{
+        AudioBackend, AudioConfig, IceServer, IceServers, PeerConnectionFactory,
+    },
 };
 
 use crate::config::{AudioMode, Config};
@@ -263,10 +269,10 @@ fn main() -> Result<()> {
             std::thread::sleep(Duration::from_millis(100));
             if pcf
                 .get_audio_playout_devices()
-                .is_ok_and(|d| !d.is_empty())
+                .is_ok_and(|d| !d.list.is_empty())
                 && pcf
                     .get_audio_recording_devices()
-                    .is_ok_and(|d| !d.is_empty())
+                    .is_ok_and(|d| !d.list.is_empty())
             {
                 break;
             }
@@ -279,23 +285,27 @@ fn main() -> Result<()> {
         // know ("signal_input").  Instead, enumerate and find the index by name.
         let input_name = virtual_audio.input_source();
         let recording_devices = pcf.get_audio_recording_devices()?;
-        let recording_index = recording_devices
+        let recording = recording_devices
+            .list
             .iter()
-            .position(|d| d.name == input_name)
+            .find(|d| d.name == input_name)
             .ok_or_else(|| anyhow::anyhow!("recording device '{}' not found", input_name))?
-            as u16;
-        pcf.set_audio_recording_device(recording_index)?;
-        info!("Selected recording device: index={}, name={}", recording_index, input_name);
+            .unique_id
+            .clone();
+        pcf.set_audio_recording_device_by_id(&recording, 0)?;
+        info!("Selected recording device: name={}", input_name);
 
         let output_name = virtual_audio.output_sink();
         let playout_devices = pcf.get_audio_playout_devices()?;
-        let playout_index = playout_devices
+        let playout = playout_devices
+            .list
             .iter()
-            .position(|d| d.name == output_name)
+            .find(|d| d.name == output_name)
             .ok_or_else(|| anyhow::anyhow!("playout device '{}' not found", output_name))?
-            as u16;
-        pcf.set_audio_playout_device(playout_index)?;
-        info!("Selected playout device: index={}, name={}", playout_index, output_name);
+            .unique_id
+            .clone();
+        pcf.set_audio_playout_device_by_id(&playout, 0)?;
+        info!("Selected playout device: name={}", output_name);
     }
 
     // Create platform with our trait implementations
@@ -310,7 +320,6 @@ fn main() -> Result<()> {
     });
 
     let platform = NativePlatform::new(
-        pcf.clone(),
         signaling_sender,
         true, // should_assume_messages_sent
         state_handler,
@@ -319,7 +328,7 @@ fn main() -> Result<()> {
 
     let http_client = http::DelegatingClient::new(SfuHttpClient);
     let _ = HTTP.set(http_client.clone());
-    let mut call_manager = CallManager::new(platform, http_client)?;
+    let mut call_manager = CallManager::new(platform, http_client, pcf.clone(), None)?;
     // A group call's client, once joined
     let mut group_client: Option<group_call::ClientId> = None;
 
@@ -399,18 +408,12 @@ fn main() -> Result<()> {
                 let peer_id = PeerId::from(pid.as_str());
                 active_peer_id = peer_id.clone();
                 info!("Creating outgoing call: call_id={}, peer_id={}", cid, pid);
-                if let Err(e) = call_manager.create_outgoing_call(
+                call_manager.create_outgoing_call(
                     peer_id,
                     call_id,
                     CallMediaType::Audio,
                     local_device_id,
-                ) {
-                    error!("Failed to create outgoing call: {}", e);
-                    control.writer.send_line(&format!(
-                        r#"{{"type":"error","message":"failed to create outgoing call: {}"}}"#,
-                        e
-                    ));
-                }
+                );
             }
             ControlMessage::Proceed {
                 call_id: cid,
@@ -465,13 +468,14 @@ fn main() -> Result<()> {
                     None => Box::new(NullVideoSink),
                 };
                 outgoing_video = Some(outgoing_video_track.clone());
-                let call_context = NativeCallContext::new(
-                    hide_ip,
-                    ice_server_list,
+                let local_media = LocalMedia {
                     outgoing_audio_track,
-                    outgoing_video_track,
-                    incoming_video_sink,
-                );
+                    outgoing_video_track: Some(outgoing_video_track),
+                };
+                let ice_config = IceConfig {
+                    hide_ip,
+                    ice_servers: IceServers::new(ice_server_list),
+                };
 
                 let call_config = CallConfig {
                     data_mode: if video_pipe.is_some() {
@@ -482,15 +486,15 @@ fn main() -> Result<()> {
                     ..Default::default()
                 };
 
-                if let Err(e) =
-                    call_manager.proceed(call_id, call_context, call_config, None)
-                {
-                    error!("Failed to proceed: {}", e);
-                    control.writer.send_line(&format!(
-                        r#"{{"type":"error","message":"failed to proceed: {}"}}"#,
-                        e
-                    ));
-                }
+                call_manager.proceed(
+                    call_id,
+                    NativeCallContext,
+                    call_config,
+                    None,
+                    local_media,
+                    ice_config,
+                    Some(incoming_video_sink),
+                );
             }
             ControlMessage::ReceivedOffer {
                 call_id: cid,
@@ -532,13 +536,7 @@ fn main() -> Result<()> {
                     receiver_identity_key,
                 };
 
-                if let Err(e) = call_manager.received_offer(
-                    peer_id,
-                    call_id,
-                    received,
-                ) {
-                    error!("Failed to process received offer: {}", e);
-                }
+                call_manager.received_offer(peer_id, call_id, received);
             }
             ControlMessage::ReceivedAnswer {
                 opaque,
@@ -563,13 +561,7 @@ fn main() -> Result<()> {
                     receiver_identity_key,
                 };
 
-                if let Err(e) = call_manager.received_answer(
-                    active_peer_id.clone(),
-                    call_id,
-                    received,
-                ) {
-                    error!("Failed to process received answer: {}", e);
-                }
+                call_manager.received_answer(active_peer_id.clone(), call_id, received);
             }
             ControlMessage::ReceivedIce { candidates, sender_device_id } => {
                 debug!("Received {} ICE candidates", candidates.len());
@@ -586,19 +578,11 @@ fn main() -> Result<()> {
                     sender_device_id: sender_device_id as DeviceId,
                 };
 
-                if let Err(e) = call_manager.received_ice(
-                    active_peer_id.clone(),
-                    call_id,
-                    received,
-                ) {
-                    error!("Failed to process received ICE: {}", e);
-                }
+                call_manager.received_ice(active_peer_id.clone(), call_id, received);
             }
             ControlMessage::Accept => {
                 info!("Accepting call");
-                if let Err(e) = call_manager.accept_call(call_id) {
-                    error!("Failed to accept call: {}", e);
-                }
+                call_manager.accept_call(call_id);
             }
             ControlMessage::JoinGroup {
                 group_id,
@@ -636,16 +620,17 @@ fn main() -> Result<()> {
                     None => Box::new(NullVideoSink),
                 };
                 outgoing_video = Some(video_track.clone());
-                let client_id = match call_manager.create_group_call_client(
+                let client_id = match call_manager.create_group_call_client(CreateGroupCallParams {
                     group_id,
                     sfu_url,
-                    Vec::new(),
-                    Some(Duration::from_millis(500)),
-                    Some(pcf.clone()),
-                    audio_track,
-                    video_track,
-                    Some(sink),
-                ) {
+                    hkdf_extra_info: Vec::new(),
+                    audio_levels_interval: Some(Duration::from_millis(500)),
+                    dred_duration: 0,
+                    svc_config: None,
+                    outgoing_audio_track: audio_track,
+                    outgoing_video_track: video_track,
+                    incoming_video_sink: Some(sink),
+                }) {
                     Ok(id) => id,
                     Err(e) => {
                         error!("Failed to create the group call: {}", e);
@@ -690,15 +675,13 @@ fn main() -> Result<()> {
                 opaque,
                 age_ms,
             } => {
-                if let Err(e) = call_manager.received_call_message(
+                call_manager.received_call_message(
                     sender_uuid,
                     sender_device_id as DeviceId,
                     local_device_id,
                     opaque,
                     Duration::from_millis(age_ms),
-                ) {
-                    error!("Failed to process a call message: {}", e);
-                }
+                );
             }
             ControlMessage::Hangup if group_client.is_some() => {
                 info!("Leaving the group call");
@@ -712,9 +695,7 @@ fn main() -> Result<()> {
             }
             ControlMessage::Hangup => {
                 info!("Hanging up");
-                if let Err(e) = call_manager.hangup() {
-                    error!("Failed to hangup: {}", e);
-                }
+                call_manager.hangup();
                 // Give time for hangup to be sent
                 std::thread::sleep(Duration::from_millis(500));
                 break;

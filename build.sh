@@ -2,22 +2,12 @@
 #
 # build.sh — build signal-call-tunnel with the required ringrtc patches.
 #
-# The ringrtc submodule is kept pristine in git. Two patches under
-# signal-call-tunnel/patches/ are applied to its working tree at build time:
+# The ringrtc submodule (v2.78.1) is kept pristine in git. One patch under
+# signal-call-tunnel/patches/ is applied to its working tree at build time:
+# ringrtc-custom-audio-backend.patch adds the generic CustomAudioDevice extension
+# point the pipe backend (src/pipe_audio.rs) plugs into, and the
+# RINGRTC_NO_VOICE_PROCESSING switch for virtual audio devices.
 #
-#   1. ringrtc-disable-vpio.patch          — skips macOS VoiceProcessingIO so
-#                                             virtual audio devices don't hang.
-#   2. ringrtc-custom-audio-backend.patch  — adds the generic CustomAudioDevice
-#                                             extension point the pipe backend
-#                                             (src/pipe_audio.rs) plugs into.
-#   3. ringrtc-default-video-codec.patch   — VP8 when an offer lists no video
-#                                             codecs (audio calls from newer clients).
-#
-# Order matters: the custom-audio-backend patch is generated against a tree that
-# already has the VPIO patch applied.
-#
-# Why this script exists
-# ----------------------
 # signal-call-tunnel/build.rs can also apply these patches, but cargo compiles
 # the ringrtc path dependency *before* running build.rs. Since the patches
 # change ringrtc's public API, a direct `cargo build` on a pristine checkout
@@ -43,9 +33,7 @@ ringrtc_dir="$repo_root/third-party/ringrtc"
 # making application idempotent. Keep this list in sync with the PATCHES table
 # in signal-call-tunnel/build.rs.
 patches=(
-  "ringrtc-disable-vpio.patch|src/rust/src/webrtc/audio_device_module.rs|RINGRTC_NO_VOICE_PROCESSING"
   "ringrtc-custom-audio-backend.patch|src/rust/src/webrtc/audio_device_module.rs|CustomAudioDevice"
-  "ringrtc-default-video-codec.patch|src/rust/src/webrtc/sdp_observer.rs|assume VP8"
 )
 
 apply_patches() {

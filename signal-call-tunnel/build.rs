@@ -13,27 +13,14 @@ struct RingrtcPatch {
     description: &'static str,
 }
 
-/// Patches applied to ringrtc, in order. The pipe-backend patch is generated
-/// against a tree that already has the VPIO patch applied, so VPIO must come
-/// first.
+/// Patches applied to ringrtc: the custom audio backend (with the VPIO switch for
+/// virtual audio devices), generated against ringrtc v2.78.1.
 const PATCHES: &[RingrtcPatch] = &[
-    RingrtcPatch {
-        patch_file: "patches/ringrtc-disable-vpio.patch",
-        marker_file: "src/rust/src/webrtc/audio_device_module.rs",
-        marker: "RINGRTC_NO_VOICE_PROCESSING",
-        description: "VPIO-disable patch for virtual audio support",
-    },
     RingrtcPatch {
         patch_file: "patches/ringrtc-custom-audio-backend.patch",
         marker_file: "src/rust/src/webrtc/audio_device_module.rs",
         marker: "CustomAudioDevice",
         description: "custom audio backend extension point",
-    },
-    RingrtcPatch {
-        patch_file: "patches/ringrtc-default-video-codec.patch",
-        marker_file: "src/rust/src/webrtc/sdp_observer.rs",
-        marker: "assume VP8",
-        description: "VP8 for offers that list no video codecs",
     },
 ];
 
