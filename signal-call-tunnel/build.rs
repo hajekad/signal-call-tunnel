@@ -29,6 +29,12 @@ const PATCHES: &[RingrtcPatch] = &[
         marker: "CustomAudioDevice",
         description: "custom audio backend extension point",
     },
+    RingrtcPatch {
+        patch_file: "patches/ringrtc-default-video-codec.patch",
+        marker_file: "src/rust/src/webrtc/sdp_observer.rs",
+        marker: "assume VP8",
+        description: "VP8 for offers that list no video codecs",
+    },
 ];
 
 fn main() {

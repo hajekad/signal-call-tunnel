@@ -10,6 +10,8 @@
 #   2. ringrtc-custom-audio-backend.patch  — adds the generic CustomAudioDevice
 #                                             extension point the pipe backend
 #                                             (src/pipe_audio.rs) plugs into.
+#   3. ringrtc-default-video-codec.patch   — VP8 when an offer lists no video
+#                                             codecs (audio calls from newer clients).
 #
 # Order matters: the custom-audio-backend patch is generated against a tree that
 # already has the VPIO patch applied.
@@ -43,6 +45,7 @@ ringrtc_dir="$repo_root/third-party/ringrtc"
 patches=(
   "ringrtc-disable-vpio.patch|src/rust/src/webrtc/audio_device_module.rs|RINGRTC_NO_VOICE_PROCESSING"
   "ringrtc-custom-audio-backend.patch|src/rust/src/webrtc/audio_device_module.rs|CustomAudioDevice"
+  "ringrtc-default-video-codec.patch|src/rust/src/webrtc/sdp_observer.rs|assume VP8"
 )
 
 apply_patches() {
