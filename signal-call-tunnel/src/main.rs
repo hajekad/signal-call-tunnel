@@ -356,6 +356,13 @@ fn main() -> Result<()> {
     loop {
         if terminate.load(Ordering::Relaxed) {
             info!("Received SIGTERM, exiting cleanly");
+            // Leave a group call properly, or the SFU keeps showing us in it
+            if let Some(client_id) = group_client {
+                call_manager.leave(client_id);
+                std::thread::sleep(Duration::from_millis(300));
+                call_manager.disconnect(client_id);
+                std::thread::sleep(Duration::from_millis(200));
+            }
             break;
         }
         while let Ok(video::Command::Camera(on)) = video_command_rx.try_recv() {
