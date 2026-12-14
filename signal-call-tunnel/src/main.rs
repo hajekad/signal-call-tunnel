@@ -365,6 +365,18 @@ fn main() -> Result<()> {
             }
             break;
         }
+        // The SFU, not a client-side timer, says when nobody else remains. Leave even if the
+        // bot restarted or never saw a participant update on its video socket.
+        if group::alone() {
+            info!("Nobody else remains in the group call, leaving");
+            if let Some(client_id) = group_client {
+                call_manager.leave(client_id);
+                std::thread::sleep(Duration::from_millis(300));
+                call_manager.disconnect(client_id);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            break;
+        }
         while let Ok(video::Command::Camera(on)) = video_command_rx.try_recv() {
             info!("Local camera: {}", on);
             if let Some(pipe) = &video_pipe {
